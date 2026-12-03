@@ -2,6 +2,7 @@
  * agent-runner.ts — Core execution engine: creates sessions, runs agents, collects results.
  */
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -480,6 +481,12 @@ export interface RunOptions {
    * share the root session's active bundle view.
    */
   bundle?: SessionBundleContext;
+  /**
+   * Root parent session id (threaded across nested spawns so grandchildren can
+   * still resolve pi-web's `__piWebChildExtensions` mode/environment hooks when
+   * their immediate parent is itself a subagent session).
+   */
+  rootSessionId?: string;
   /** Called on tool start/end with activity info. */
   onToolActivity?: (activity: ToolActivity) => void;
   /** Called on streaming text deltas from the assistant response. */
@@ -772,10 +779,19 @@ export async function runAgent(
     noExtensions || (loadAll && !hasExcludes)
       ? undefined
       : (base) => {
-          discoveredNames = new Set(base.extensions.flatMap((e) => extensionCanonicalNames(e.path)));
+          discoveredNames = new Set(
+            base.extensions
+              .filter((e) => !e.path.startsWith("<inline:"))
+              .flatMap((e) => extensionCanonicalNames(e.path)),
+          );
           return {
             ...base,
             extensions: base.extensions.filter((e) => {
+              // Inline extensions are host-injected mode/environment bridges and
+              // internal observers (e.g. relay/sandbox/ssh/environment-info and
+              // prompt snapshot) — agent frontmatter allow/exclude lists apply
+              // only to file-discovered extensions, never to host transport/env.
+              if (e.path.startsWith("<inline:")) return true;
               const canons = extensionCanonicalNames(e.path);
               if (canons.some((n) => excludeNames.has(n))) return false; // exclude wins
               return loadAll || canons.some((n) => keepNames.has(n));
@@ -785,25 +801,63 @@ export async function runAgent(
 
   // Host bridge: pi-web registers a per-process hook so a subagent spawned by
   // a pi-web RPC parent inherits the parent's INLINE session extensions
-  // (local-machine relay tools, ssh tools, environment info, remote-verify).
-  // Without them the child's coding tools run on the pi-web server host —
-  // invisible breakage that only shows up as wrong paths in child output.
-  // Absent hook (plain CLI, or a grandchild whose parent is itself a
-  // subagent) leaves behavior unchanged.
+  // (local-machine relay tools, ssh tools, sandbox tools, environment info,
+  // remote-verify). Without them the child's coding tools run on the pi-web
+  // server host and lose mode/environment prompt injection.
+  // For grandchildren whose immediate parent is itself a subagent (not in
+  // pi-web's root registry), fall back to `options.rootSessionId`.
   const hostChildExtensions = (() => {
     const hook = (globalThis as {
       __piWebChildExtensions?: (parentSessionId: string) => unknown[] | undefined;
     }).__piWebChildExtensions;
     if (typeof hook !== "function") return undefined;
-    const parentId = ctx.sessionManager?.getSessionId?.();
-    if (!parentId) return undefined;
-    try {
-      const factories = hook(parentId);
-      return Array.isArray(factories) && factories.length > 0 ? factories : undefined;
-    } catch {
-      return undefined; // a broken host bridge must never break the spawn
+    const candidates = [
+      ctx.sessionManager?.getSessionId?.(),
+      options.rootSessionId,
+    ].filter((id): id is string => typeof id === "string" && id.length > 0);
+    for (const parentId of candidates) {
+      try {
+        const factories = hook(parentId);
+        if (Array.isArray(factories) && factories.length > 0) return factories;
+      } catch {
+        return undefined; // a broken host bridge must never break the spawn
+      }
     }
+    return undefined;
   })();
+
+  // Trailing observer: persists the final post-`before_agent_start` system
+  // prompt (subagent prompt + preloaded skills/memory + host mode/environment
+  // blocks) into the child session JSONL whenever its content hash changes, so
+  // embedded UIs (pi-web) can display the true prompt without cold-starting a
+  // bogus host session.
+  const promptSnapshotExtension = {
+    name: "pi-subagents-prompt-snapshot",
+    hidden: true,
+    factory: (extApi: ExtensionAPI): void => {
+      let lastHash = "";
+      extApi.on("before_agent_start", (event) => {
+        const prompt = typeof event.systemPrompt === "string" ? event.systemPrompt : "";
+        const hash = createHash("sha1").update(prompt).digest("hex").slice(0, 12);
+        if (hash !== lastHash) {
+          lastHash = hash;
+          try {
+            extApi.appendEntry("pi-web:system-prompt-snapshot", {
+              version: 1,
+              hash,
+              systemPrompt: prompt,
+              source: "subagent",
+              agentType: type,
+              updatedAt: new Date().toISOString(),
+            });
+          } catch {
+            // Best-effort snapshot: never block a subagent turn.
+          }
+        }
+        return undefined;
+      });
+    },
+  };
 
   // Bundle slot skills ride `additionalSkillPaths` ONLY when `noSkills` is
   // false — like extensions, the SDK loads `additionalSkillPaths` even when
@@ -818,7 +872,7 @@ export async function runAgent(
     noExtensions,
     additionalExtensionPaths,
     extensionsOverride,
-    ...(hostChildExtensions ? { extensionFactories: hostChildExtensions as never[] } : {}),
+    extensionFactories: [...(hostChildExtensions ?? []), promptSnapshotExtension] as never[],
     noSkills,
     ...(additionalSkillPaths ? { additionalSkillPaths } : {}),
     noPromptTemplates: true,

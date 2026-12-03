@@ -776,6 +776,7 @@ export class AgentManager {
       registry: options.registry,
       buildRegistryFor: options.buildRegistryFor,
       bundle: options.bundle,
+      rootSessionId: options.rootSessionId,
       agentId: id,
       model: options.model,
       maxTurns: options.maxTurns,
