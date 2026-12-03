@@ -258,6 +258,20 @@ pi });
     expect(bindOrder).toBeLessThan(promptOrder);
   });
 
+  it("relays child UI dialogs prefixed with config.displayName when parent hasUI", async () => {
+    const { session } = createSession("UI");
+    createAgentSession.mockResolvedValue({ session });
+    const notify = vi.fn();
+    const uiCtx = { ...ctx, hasUI: true, mode: "rpc", ui: { notify } } as any;
+
+    await runAgent(uiCtx, "Explore", "Say UI", { pi });
+
+    const bindArg = session.bindExtensions.mock.calls[0]?.[0];
+    expect(bindArg?.uiContext).toBeDefined();
+    bindArg.uiContext.notify("Need input", "info");
+    expect(notify).toHaveBeenCalledWith("[Explore] Need input", "info");
+  });
+
   it("passes effective cwd and agentDir to the loader and settings manager", async () => {
     const { session } = createSession("CONFIGURED");
     createAgentSession.mockResolvedValue({ session });

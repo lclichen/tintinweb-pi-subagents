@@ -1115,7 +1115,7 @@ export async function runAgent(
   // keep the no-op — the child prompt covers that case with assumptions +
   // report-back guidance. Mirroring ctx.mode keeps extensions that branch on
   // it (setWidget render paths) behaving like the host they now talk to.
-  const childUI = ctx.hasUI && ctx.ui ? createSubagentUIContext(ctx.ui, config.name) : undefined;
+  const childUI = ctx.hasUI && ctx.ui ? createSubagentUIContext(ctx.ui, config.displayName) : undefined;
   await session.bindExtensions({
     ...(childUI ? { uiContext: childUI, mode: ctx.mode } : {}),
     onError: (err) => {
