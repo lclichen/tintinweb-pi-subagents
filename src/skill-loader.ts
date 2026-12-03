@@ -30,17 +30,31 @@ export interface PreloadedSkill {
   content: string;
 }
 
-export function preloadSkills(skillNames: string[], cwd: string): PreloadedSkill[] {
-  return skillNames.map((name) => ({ name, content: loadSkillContent(name, cwd) }));
+export interface PreloadSkillsOptions {
+  /**
+   * Extra skill roots supplied by active bundle slots, in descending priority
+   * order (first wins). Searched after project-root skills and before global
+   * user skills so project files override slots and slots override globals.
+   */
+  bundleSkillDirs?: readonly string[];
 }
 
-function loadSkillContent(name: string, cwd: string): string {
+export function preloadSkills(
+  skillNames: string[],
+  cwd: string,
+  options?: PreloadSkillsOptions,
+): PreloadedSkill[] {
+  return skillNames.map((name) => ({ name, content: loadSkillContent(name, cwd, options?.bundleSkillDirs) }));
+}
+
+function loadSkillContent(name: string, cwd: string, bundleSkillDirs?: readonly string[]): string {
   if (isUnsafeName(name)) {
     return `(Skill "${name}" skipped: name contains path traversal characters)`;
   }
   const roots = [
     join(cwd, ".pi", "skills"), // project — Pi standard
     join(cwd, ".agents", "skills"), // project — Agent Skills spec
+    ...(bundleSkillDirs ?? []), // active bundle slots (descending priority)
     join(getAgentDir(), "skills"), // user — Pi standard
     join(homedir(), ".agents", "skills"), // user — Agent Skills spec
     join(homedir(), ".pi", "skills"), // legacy global, pre-Pi

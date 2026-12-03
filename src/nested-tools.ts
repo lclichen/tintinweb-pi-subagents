@@ -15,6 +15,7 @@ import {
   resolveEnabledTypeIn,
   resolveTypeIn,
 } from "./agent-types.js";
+import type { SessionBundleContext } from "./bundle-context.js";
 import { loadCustomAgents } from "./custom-agents.js";
 import { isolationParam, resolveAgentInvocationConfig } from "./invocation-config.js";
 import { resolveModel } from "./model-resolver.js";
@@ -71,6 +72,8 @@ interface NestedSpawnOptions {
   registry: Map<string, AgentConfig>;
   /** Registry builder threaded to this child's own nested delegation. */
   buildRegistryFor?: (configCwd: string) => Map<string, AgentConfig>;
+  /** Active bundle-slot resources inherited from the root pi-web session. */
+  bundle?: SessionBundleContext;
 }
 
 export interface NestedAgentManager {
@@ -113,6 +116,8 @@ export interface NestedToolContext {
    * construction falls back to a default-preserving tolerant build.
    */
   buildRegistryFor?: (configCwd: string) => Map<string, AgentConfig>;
+  /** Active bundle-slot resources inherited from the root pi-web session. */
+  bundle?: SessionBundleContext;
 }
 
 function textResult(text: string, isError = false) {
@@ -159,7 +164,11 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
   // worktree isolation, the copy) — never from the owning session's registry,
   // which is shared with the main conversation and every other agent.
   const loadRegistry = () =>
-    (context.buildRegistryFor ?? ((cwd: string) => buildAgentRegistry(loadCustomAgents(cwd))))(context.configCwd);
+    (
+      context.buildRegistryFor
+      ?? ((cwd: string) =>
+        buildAgentRegistry(loadCustomAgents(cwd, false, { bundleAgentDirs: context.bundle?.agentDirs })))
+    )(context.configCwd);
   const allowedTypesIn = (registry: Map<string, AgentConfig>): Set<string> | undefined =>
     context.allowedSubagents === "all"
       ? undefined
@@ -309,6 +318,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         // the same one the allowlist and dispatch above resolved against.
         registry,
         buildRegistryFor: context.buildRegistryFor,
+        bundle: context.bundle,
       };
 
       // Transcript wiring, same gate as the top-level path: the child's

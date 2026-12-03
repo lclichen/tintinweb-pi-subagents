@@ -21,6 +21,7 @@ import { buildNewAgentFile, disableInContent, enableInContent, isEmptyStub, loca
 import { AgentManager, isTopLevelAgent } from "./agent-manager.js";
 import { getAgentConversation, getDefaultMaxTurns, getGraceTurns, getRememberAgents, normalizeMaxTurns, resolveEffectiveMaxTurns, SUBAGENT_TOOL_NAMES, setDefaultMaxTurns, setGraceTurns, setRememberAgents, steerAgent } from "./agent-runner.js";
 import { BUILTIN_TOOL_NAMES, createAgentTypeState, NO_FALLBACK } from "./agent-types.js";
+import { readSessionBundleContext } from "./bundle-context.js";
 import { inChildSessionContext } from "./child-context.js";
 import { type RpcHandle, registerRpcHandlers } from "./cross-extension-rpc.js";
 import { loadCustomAgents } from "./custom-agents.js";
@@ -399,6 +400,12 @@ export default function (pi: ExtensionAPI) {
   // The session's working directory. Adopted from ctx.cwd on session_start;
   // activation-time default is process.cwd() (identical in the CLI).
   let sessionCwd = process.cwd();
+  // Active session id for reading pi-web's per-session bundle context hook.
+  // Undefined at activation time and in standalone CLI runs without the hook.
+  let bundleSessionId: string | undefined;
+  let lastBundleAgentDirsKey = "";
+  const bundleAgentDirs = (): readonly string[] | undefined =>
+    readSessionBundleContext(bundleSessionId)?.agentDirs;
   const adoptSessionCwd = (cwd: string | undefined) => {
     if (!cwd) return;
     // Resolve against the process cwd so spelling differences (trailing
@@ -412,11 +419,14 @@ export default function (pi: ExtensionAPI) {
   // the initial load, which happens hundreds of lines before settings are applied.
   let strictAgentFiles = loadSettings(sessionCwd).strictAgentFiles === true;
 
-  /** Reload agents from project/global custom agent dirs and merge with defaults (called on init and each Agent invocation). */
+  /** Reload agents from project/global/bundle custom agent dirs and merge with defaults (called on init and each Agent invocation). */
   const reloadCustomAgents = (strict = false) => {
+    const dirs = bundleAgentDirs();
+    lastBundleAgentDirsKey = dirs ? dirs.join("\0") : "";
+    const loadOpts = dirs?.length ? { bundleAgentDirs: dirs } : undefined;
     let userAgents: Map<string, AgentConfig>;
     try {
-      userAgents = loadCustomAgents(sessionCwd, strict);
+      userAgents = loadCustomAgents(sessionCwd, strict, loadOpts);
     } catch (err) {
       if (!strict) throw err;
       // A strict load aborts at the FIRST bad file, but everything parsed
@@ -424,7 +434,7 @@ export default function (pi: ExtensionAPI) {
       // with a warning) so dispatch and the advertised schema stay
       // self-consistent with what reloads can still reach, then rethrow —
       // the caller decides whether failing closed stops the flow (#206).
-      agentTypes.register(loadCustomAgents(sessionCwd, false));
+      agentTypes.register(loadCustomAgents(sessionCwd, false, loadOpts));
       throw err;
     }
     agentTypes.register(userAgents);
@@ -701,6 +711,8 @@ export default function (pi: ExtensionAPI) {
     // back silently; a bad agent type should not be quieter. Throws become error
     // envelopes at the RPC boundary. Reload first so an agent file added mid
     // session is spawnable here too, not only through the Agent tool.
+    const liveSessionId = ctxRef?.sessionManager?.getSessionId?.();
+    if (liveSessionId) bundleSessionId = liveSessionId;
     reloadCustomAgents();
     const dispatch = agentTypes.resolveSpawnType(type);
     if (!dispatch.ok) throw new Error(dispatch.message);
@@ -736,6 +748,9 @@ export default function (pi: ExtensionAPI) {
     delete safeOptions.depth;
     delete safeOptions.maxSubagentDepth;
     delete safeOptions.configCwd;
+    // Internal too: bundle paths come only from the host's trusted hook, never
+    // from cross-extension RPC callers.
+    delete safeOptions.bundle;
     // Also internal: it names a transcript directory, so a forged value would
     // be a path-traversal primitive.
     delete safeOptions.rootSessionId;
@@ -828,16 +843,22 @@ export default function (pi: ExtensionAPI) {
     // in-memory state to the built-in defaults, so keys the new tree leaves
     // unset don't inherit the previous directory's policy.
     const previousCwd = sessionCwd;
+    bundleSessionId = ctx.sessionManager?.getSessionId?.();
     adoptSessionCwd(ctx.cwd);
     manager.sessionCwd = sessionCwd;
-    if (sessionCwd !== previousCwd) {
-      // Rebuild everything that activation keyed off the process cwd: reset
-      // in-memory settings to the built-in defaults first, then layer THIS
-      // directory's settings on top, and re-discover its custom agents —
-      // otherwise keys the new tree leaves unset inherit the old directory's
-      // policy, and its agents resolve through the old registry.
-      applyDefaultSettings(settingsAppliers);
-      applyAndEmitLoaded(settingsAppliers, emitSettings, sessionCwd);
+    const cwdChanged = sessionCwd !== previousCwd;
+    const nextBundleAgentDirsKey = (bundleAgentDirs() ?? []).join("\0");
+    const bundleDirsChanged = nextBundleAgentDirsKey !== lastBundleAgentDirsKey;
+    if (cwdChanged || bundleDirsChanged) {
+      if (cwdChanged) {
+        // Rebuild everything that activation keyed off the process cwd: reset
+        // in-memory settings to the built-in defaults first, then layer THIS
+        // directory's settings on top, and re-discover its custom agents —
+        // otherwise keys the new tree leaves unset inherit the old directory's
+        // policy, and its agents resolve through the old registry.
+        applyDefaultSettings(settingsAppliers);
+        applyAndEmitLoaded(settingsAppliers, emitSettings, sessionCwd);
+      }
       // A strict failure still converges the state (reloadCustomAgents
       // registers the tolerant roster before rethrowing) — re-register the
       // Agent tool with the adopted roster either way, THEN surface the
@@ -1166,6 +1187,8 @@ export default function (pi: ExtensionAPI) {
     rpcHandle?.unsubConsume();
     rpcHandle = undefined;
     currentCtx = undefined;
+    bundleSessionId = undefined;
+    lastBundleAgentDirsKey = "";
     // Only release the global slot if this activation claimed it — a child
     // session's shutdown must not delete the root session's registry entry.
     if (ownsManagerRegistry && (globalThis as any)[MANAGER_KEY] === registryEntry) {
@@ -1833,7 +1856,9 @@ Terse command-style prompts produce shallow, generic work.
       // Ensure we have UI context for widget rendering
       widget.setUICtx(ctx.ui as UICtx);
 
-      // Reload custom agents so new project/global .md files are picked up without restart
+      const liveSessionId = ctx.sessionManager?.getSessionId?.();
+      if (liveSessionId) bundleSessionId = liveSessionId;
+      // Reload custom agents so new project/global/bundle .md files are picked up without restart
       reloadCustomAgents();
 
       const rawType = params.subagent_type as SubagentType;
@@ -3162,7 +3187,14 @@ Terse command-style prompts produce shallow, generic work.
       return;
     }
 
-    const file = locateAgentFile(name, cfg.sourcePath);
+    const file = locateAgentFile(name, cfg.sourcePath, sessionCwd);
+    if (file?.location === "bundle") {
+      ctx.ui.notify(
+        `"${name}" comes from a read-only bundle slot (${file.path}). Override it in .pi/agents/ or manage the bundle instead.`,
+        "warning",
+      );
+      return;
+    }
     const isDefault = cfg.isDefault === true;
     const disabled = cfg.enabled === false;
 
@@ -3247,7 +3279,14 @@ Terse command-style prompts produce shallow, generic work.
 
   /** Disable an agent: set enabled: false in its .md file, or create a stub for built-in defaults. */
   async function disableAgent(ctx: ExtensionCommandContext, name: string) {
-    const file = locateAgentFile(name, agentTypes.getAgentConfig(name)?.sourcePath);
+    const file = locateAgentFile(name, agentTypes.getAgentConfig(name)?.sourcePath, sessionCwd);
+    if (file?.location === "bundle") {
+      ctx.ui.notify(
+        `Cannot modify "${name}" in read-only bundle slot (${file.path}). Override it in .pi/agents/ or manage the bundle instead.`,
+        "warning",
+      );
+      return;
+    }
     if (file) {
       // Existing file — set enabled: false in frontmatter (idempotent)
       const content = readFileSync(file.path, "utf-8");
@@ -3288,8 +3327,15 @@ Terse command-style prompts produce shallow, generic work.
 
   /** Enable a disabled agent by removing enabled: false from its frontmatter. */
   async function enableAgent(ctx: ExtensionCommandContext, name: string) {
-    const file = locateAgentFile(name, agentTypes.getAgentConfig(name)?.sourcePath);
+    const file = locateAgentFile(name, agentTypes.getAgentConfig(name)?.sourcePath, sessionCwd);
     if (!file) return;
+    if (file.location === "bundle") {
+      ctx.ui.notify(
+        `Cannot modify "${name}" in read-only bundle slot (${file.path}). Override it in .pi/agents/ or manage the bundle instead.`,
+        "warning",
+      );
+      return;
+    }
 
     const content = readFileSync(file.path, "utf-8");
     const { content: updated, changed } = enableInContent(content);

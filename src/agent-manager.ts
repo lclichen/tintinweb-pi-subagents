@@ -20,6 +20,7 @@ import { isAbsolute } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
+import type { SessionBundleContext } from "./bundle-context.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
 import type { AgentConfig, AgentInvocation, AgentRecord, AgentTombstone, IsolationMode, MentionResolution, SubagentType, ThinkingLevel } from "./types.js";
@@ -305,6 +306,8 @@ interface SpawnOptions {
   registry: Map<string, AgentConfig>;
   /** Registry builder threaded to nested delegation (applies the session's `disableDefaultAgents`). */
   buildRegistryFor?: (configCwd: string) => Map<string, AgentConfig>;
+  /** Active bundle-slot resources threaded to nested runs from the root pi-web session. */
+  bundle?: SessionBundleContext;
 }
 
 interface ResumeOptions {
@@ -772,6 +775,7 @@ export class AgentManager {
       pi,
       registry: options.registry,
       buildRegistryFor: options.buildRegistryFor,
+      bundle: options.bundle,
       agentId: id,
       model: options.model,
       maxTurns: options.maxTurns,

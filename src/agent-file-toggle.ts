@@ -31,7 +31,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { parseAgentFrontmatter } from "./custom-agents.js";
 import type { AgentConfig } from "./types.js";
 
-export type AgentFileLocation = "project" | "workspace" | "personal";
+export type AgentFileLocation = "project" | "workspace" | "bundle" | "personal";
 
 export const projectAgentsDir = (cwd: string = process.cwd()) => join(cwd, ".pi", "agents");
 export const workspaceAgentsDir = (cwd: string = process.cwd()) => join(cwd, ".agents", "agents");
@@ -81,15 +81,32 @@ export function locateAgentFile(
   return findAgentFile(name, cwd);
 }
 
+/** True when `path` sits inside a pi-web bundle slot's `.pi/bundles/<slot>/.pi/agents/` dir. */
+function isBundleAgentPath(path: string): boolean {
+  const parts = path.split(/[/\\]+/);
+  for (let i = 0; i <= parts.length - 6; i++) {
+    if (
+      parts[i] === ".pi"
+      && parts[i + 1] === "bundles"
+      && parts[i + 2].length > 0
+      && parts[i + 3] === ".pi"
+      && parts[i + 4] === "agents"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Which discovery location a loaded agent's file came from. Only ever names
- * a directory in a confirmation prompt, so an unrecognized parent — which
- * loadCustomAgents cannot currently produce — reports as personal rather than
- * widening the type for a case that has no better answer.
+ * a directory in a confirmation prompt (and marks read-only bundle-slot files),
+ * so an unrecognized parent reports as personal.
  */
 function classifyAgentDir(path: string, cwd: string): AgentFileLocation {
   if (path.startsWith(projectAgentsDir(cwd) + sep)) return "project";
   if (path.startsWith(workspaceAgentsDir(cwd) + sep)) return "workspace";
+  if (isBundleAgentPath(path)) return "bundle";
   return "personal";
 }
 

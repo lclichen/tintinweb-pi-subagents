@@ -18,6 +18,7 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { BUILTIN_TOOL_NAMES, buildAgentRegistry, getAgentConfigIn, getConfigIn, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForTypeIn, moduleDefaultRegistry } from "./agent-types.js";
+import { readSessionBundleContext, type SessionBundleContext } from "./bundle-context.js";
 import { runInChildSessionContext } from "./child-context.js";
 import { buildParentContext, extractText } from "./context.js";
 import { loadCustomAgents } from "./custom-agents.js";
@@ -472,6 +473,13 @@ export interface RunOptions {
    * parent's repo, so config resolving inside it is correct.)
    */
   configCwd?: string;
+  /**
+   * Active bundle-slot resources inherited from the spawning pi-web session.
+   * Top-level spawns resolve this via `globalThis.__piWebSessionBundleContext`;
+   * nested delegation threads the resolved snapshot down so grandchildren
+   * share the root session's active bundle view.
+   */
+  bundle?: SessionBundleContext;
   /** Called on tool start/end with activity info. */
   onToolActivity?: (activity: ToolActivity) => void;
   /** Called on streaming text deltas from the assistant response. */
@@ -641,6 +649,7 @@ export async function runAgent(
   // Filesystem work happens in effectiveCwd; config discovery in configCwd.
   // They differ only for SpawnOptions.cwd spawns (config stays with the parent).
   const configCwd = options.configCwd ?? effectiveCwd;
+  const bundle = options.bundle ?? readSessionBundleContext(ctx.sessionManager?.getSessionId?.());
 
   const env = await detectEnv(options.pi, effectiveCwd);
 
@@ -661,7 +670,7 @@ export async function runAgent(
 
   // Skill preloading: when skills is string[], preload their content into prompt
   if (Array.isArray(skills)) {
-    const loaded = preloadSkills(skills, configCwd);
+    const loaded = preloadSkills(skills, configCwd, { bundleSkillDirs: bundle?.skillDirs });
     if (loaded.length > 0) {
       extras.skillBlocks = loaded;
     }
@@ -744,7 +753,17 @@ export async function runAgent(
   // It's only needed when we're neither loading everything without excludes
   // (`extensions: true` or a `"*"` wildcard) nor nothing (`noExtensions`).
   const loadAll = extensions === true || extensionsSpec?.wildcard === true;
-  const additionalExtensionPaths = extensionsSpec?.paths.length ? extensionsSpec.paths : undefined;
+  // Bundle slot extensions ride `additionalExtensionPaths` ONLY when the agent
+  // allows extensions — the SDK still loads `additionalExtensionPaths` even
+  // when `noExtensions: true`. When `extensions` is an allowlist/exclude list,
+  // `extensionsOverride` below filters bundle entries identically to project ones.
+  const rawAdditionalExtensionPaths = [
+    ...(noExtensions ? [] : (bundle?.extensionPaths ?? [])),
+    ...(extensionsSpec?.paths ?? []),
+  ];
+  const additionalExtensionPaths = rawAdditionalExtensionPaths.length > 0
+    ? [...new Set(rawAdditionalExtensionPaths)]
+    : undefined;
   // Pre-filter discovered set, captured by the override — the exclude-typo warning
   // must compare against this, not the surviving set (absence from survivors is
   // an exclude *succeeding*).
@@ -786,6 +805,13 @@ export async function runAgent(
     }
   })();
 
+  // Bundle slot skills ride `additionalSkillPaths` ONLY when `noSkills` is
+  // false — like extensions, the SDK loads `additionalSkillPaths` even when
+  // `noSkills: true` (which covers both `skills: false` and preloaded `string[]`).
+  const additionalSkillPaths = !noSkills && bundle?.skillDirs.length
+    ? [...bundle.skillDirs]
+    : undefined;
+
   const loader = new DefaultResourceLoader({
     cwd: configCwd,
     agentDir,
@@ -794,6 +820,7 @@ export async function runAgent(
     extensionsOverride,
     ...(hostChildExtensions ? { extensionFactories: hostChildExtensions as never[] } : {}),
     noSkills,
+    ...(additionalSkillPaths ? { additionalSkillPaths } : {}),
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
@@ -904,10 +931,13 @@ export async function runAgent(
         maxSubagentDepth: effectiveMaxDepth,
         allowedSubagents: agentConfig.allowedSubagents,
         configCwd,
+        bundle,
         // Default preserves the pre-threading nested behavior: defaults
         // enabled, non-strict load from the branch's own config root.
         buildRegistryFor:
-          options.buildRegistryFor ?? ((root: string) => buildAgentRegistry(loadCustomAgents(root))),
+          options.buildRegistryFor
+          ?? ((root: string) =>
+            buildAgentRegistry(loadCustomAgents(root, false, { bundleAgentDirs: bundle?.agentDirs }))),
       })
     : [];
   const nestedToolNames = new Set(nestedTools.map(tool => tool.name));

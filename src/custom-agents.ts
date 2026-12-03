@@ -41,13 +41,29 @@ const RESERVED_IN_TYPE = ":";
  * files can claim the same one; the later load wins, as it always has for a
  * filename clash, and `warnSkippedOverride` reports the substitution.
  */
-export function loadCustomAgents(cwd: string, strict = false): Map<string, AgentConfig> {
+export interface LoadCustomAgentsOptions {
+  /**
+   * Extra agent directories supplied by active bundle slots, in ascending
+   * priority order (later entries override earlier ones). Loaded after global
+   * agents and before workspace/project root agents so project files always win.
+   */
+  bundleAgentDirs?: readonly string[];
+}
+
+export function loadCustomAgents(
+  cwd: string,
+  strict = false,
+  options?: LoadCustomAgentsOptions,
+): Map<string, AgentConfig> {
   const globalDir = join(getAgentDir(), "agents");
   const workspaceProjectDir = join(cwd, ".agents", "agents");
   const projectDir = join(cwd, ".pi", "agents");
 
   const agents = new Map<string, AgentConfig>();
   loadFromDir(globalDir, agents, "global", strict);            // lowest priority
+  for (const dir of options?.bundleAgentDirs ?? []) {
+    loadFromDir(dir, agents, "project", strict);               // active bundle slots (ascending)
+  }
   loadFromDir(workspaceProjectDir, agents, "project", strict); // shared workspace
   loadFromDir(projectDir, agents, "project", strict);          // highest priority (overwrites)
 
